@@ -3,14 +3,21 @@ import json
 import base64
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from google.cloud import vision
 from google.protobuf.json_format import MessageToDict
 from google.oauth2 import service_account
+from fastapi.responses import JSONResponse
 from openai import OpenAI
 
 load_dotenv()
+
+from rate_limit import enforce_rate_limit  # noqa: E402  (reads its settings from .env)
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_REQUEST_BYTES = MAX_IMAGE_BYTES + 64 * 1024  # room for the rest of the form
+MAX_LABEL_CHARS = 8000
 
 # ---------- Initialize OpenAI client ----------
 openai_client = None
@@ -57,24 +64,52 @@ origins = [
     "https://healthcheck-backend-g2hd.onrender.com"
 ]
 
+
+
+@app.middleware("http")
+async def limit_request_size(request: Request, call_next):
+    """Refuse oversized uploads before any of the file is read."""
+    if request.method == "POST":
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            return JSONResponse({"detail": "The upload size is missing."}, status_code=411)
+        if int(length) > MAX_REQUEST_BYTES:
+            return JSONResponse({"detail": "The image is too large. The limit is 10 MB."}, status_code=413)
+    return await call_next(request)
+
+
+# Added last so that error responses above also carry the CORS headers
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
 
+def is_supported_image(data: bytes) -> bool:
+    """Check the file's own signature, because its name and type can be faked."""
+    return (
+        data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM"))
+        or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+    )
+
+
 # ---------- Google Vision image processing ----------
-async def vision_process_uploaded_image(image_file: UploadFile):
+def vision_process_uploaded_image(image_file: UploadFile):
     if vision_client is None:
         raise HTTPException(status_code=500, detail="Vision client not initialized.")
         
     try:
-        image_content = await image_file.read()
+        image_content = image_file.file.read(MAX_IMAGE_BYTES + 1)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not read uploaded image: {e}")
+        print(f"Upload read error: {e}")
+        raise HTTPException(status_code=400, detail="Could not read the uploaded image.")
+
+    if len(image_content) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="The image is too large. The limit is 10 MB.")
+    if not is_supported_image(image_content):
+        raise HTTPException(status_code=415, detail="Please upload a JPEG, PNG, WebP, GIF or BMP image.")
 
     try:
         image = vision.Image(content=image_content)
@@ -87,7 +122,7 @@ async def vision_process_uploaded_image(image_file: UploadFile):
         response = vision_client.annotate_image({"image": image, "features": features})
         vision_results = MessageToDict(response._pb)
 
-        detected_text = vision_results.get("textAnnotations", [{}])[0].get("description", "").strip() or "No text detected."
+        detected_text = (vision_results.get("textAnnotations") or [{}])[0].get("description", "").strip() or "No text detected."
         labels = [
             f"{label.get('description')} (Score: {round(float(label.get('score', 0)), 2)})"
             for label in vision_results.get("labelAnnotations", [])[:5]
@@ -97,11 +132,11 @@ async def vision_process_uploaded_image(image_file: UploadFile):
 
     except Exception as e:
         print(f"Cloud Vision API Error: {e}")
-        raise HTTPException(status_code=500, detail=f"Cloud Vision API call failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not read the label. Please try again later.")
 
 
 # ---------- OpenAI analysis ----------
-async def analyze_with_openai(detected_text: str, labels: list) -> str:
+def analyze_with_openai(detected_text: str, labels: list) -> str:
     if not os.getenv("OPENAI_API_KEY"):
         return "LLM Analysis failed: OPENAI_API_KEY not configured on the server."
 
@@ -109,7 +144,7 @@ async def analyze_with_openai(detected_text: str, labels: list) -> str:
     You are an expert food and health analyst. Your task is to analyze a food label.
 
     --- RAW TEXT (OCR) ---
-    {detected_text}
+    {detected_text[:MAX_LABEL_CHARS]}
 
     --- DETECTED OBJECTS ---
     {', '.join(labels)}
@@ -125,6 +160,7 @@ async def analyze_with_openai(detected_text: str, labels: list) -> str:
         # Modern OpenAI SDK call
         response = openai_client.chat.completions.create(
             model="gpt-4o-mini",
+            max_tokens=600,
             messages=[
                 {
                     "role": "system",
@@ -162,21 +198,20 @@ async def analyze_with_openai(detected_text: str, labels: list) -> str:
 
     except Exception as e:
         print(f"OpenAI API Error: {e}")
-        return f"LLM Analysis failed due to API error: {e}"
+        raise HTTPException(status_code=502, detail="The analysis failed. Please try again later.")
 
 
 # ---------- Main Endpoint ----------
-@app.post("/")
-async def analyze_image_endpoint(image_file: UploadFile = File(...)):
-    print(f"INFO: Received file: {image_file.filename}")
-    
-    vision_results = await vision_process_uploaded_image(image_file)
+# A plain "def" so FastAPI runs the slow network calls in a worker thread
+@app.post("/", dependencies=[Depends(enforce_rate_limit)])
+def analyze_image_endpoint(image_file: UploadFile = File(...)):
+    vision_results = vision_process_uploaded_image(image_file)
     detected_text = vision_results["text"]
     labels = vision_results["labels"]
 
     print(f"INFO: Vision detected {len(detected_text)} characters and {len(labels)} labels.")
     
-    openai_summary = await analyze_with_openai(detected_text, labels)
+    openai_summary = analyze_with_openai(detected_text, labels)
 
     return {
         "summary": openai_summary,
