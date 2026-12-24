@@ -55,5 +55,5 @@ It combines the power of **Google Cloud Vision API** (for text extraction) and *
 
 ### 1️⃣ Clone the Repository
 ```bash
-git clone https://github.com/your-username/NutriVision.git
-cd NutriVision
+git clone https://github.com/subhasis-kalia-dev/HealthCheck_Backend.git
+cd HealthCheck_Backend

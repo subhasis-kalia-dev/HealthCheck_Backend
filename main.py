@@ -1,7 +1,6 @@
 import os
 import json
 import base64
-from io import BytesIO
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException
